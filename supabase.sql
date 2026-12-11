@@ -86,3 +86,6 @@ create policy "service_photos_select" on storage.objects for select
 drop policy if exists "service_photos_delete" on storage.objects;
 create policy "service_photos_delete" on storage.objects for delete to authenticated
   using (bucket_id = 'service-photos' and auth.uid()::text = (storage.foldername(name))[1]);
+
+-- Classification of receivables; existing rows remain services.
+ALTER TABLE public.services ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT 'service' CHECK (category IN ('service','shop_part','supplier_part'));
