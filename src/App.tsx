@@ -391,8 +391,8 @@ function StorePage({store,data,onBack,onAddService,onDeleteService,onUpdateServi
         {expanded&&<div className="service-subgroup">{g.services.map(s=><ServiceRow key={s.id} s={s} data={data} selected={selected.includes(s.id)} onToggle={()=>toggle(s.id)} onEdit={()=>setEditingService(s)} onDuplicate={()=>duplicateService(s)} duplicating={duplicating} onDelete={()=>confirm('Cancelar este lançamento?')&&onDeleteService(s.id)}/>)}</div>}
       </div>
     })}{!visible.length&&<Empty title={tab==='open'?'Nenhum serviço em aberto':'Nenhum lançamento aqui'} text={tab==='open'?'Nenhum saldo em aberto nos serviços do período selecionado.':'Os serviços aparecerão conforme forem lançados.'}/>}</div>
-    {serviceModal&&<ServiceModal storeId={store.id} onClose={()=>setServiceModal(false)} onSave={async (p,qty)=>{await onAddService(p,qty);setServiceModal(false)}}/>}
-    {editingService&&<ServiceModal storeId={store.id} initial={editingService} onClose={()=>setEditingService(null)} onSave={async p=>{await onUpdateService(editingService.id,p);setEditingService(null)}}/>}
+    {serviceModal&&<ServiceModal services={data.services} storeId={store.id} onClose={()=>setServiceModal(false)} onSave={async (p,qty)=>{await onAddService(p,qty);setServiceModal(false)}}/>}
+    {editingService&&<ServiceModal services={data.services} storeId={store.id} initial={editingService} onClose={()=>setEditingService(null)} onSave={async p=>{await onUpdateService(editingService.id,p);setEditingService(null)}}/>}
     {paymentModal&&<PaymentModal total={selectedTotal} onClose={()=>setPaymentModal(false)} onSave={async (amount,method,note,discount)=>{await onPayment(store.id,selected,amount,method,note,discount);setSelected([]);setPaymentModal(false)}}/>}
     {statement&&<StatementModal store={store} data={data} businessName={businessName} initialRange={range} onClose={()=>setStatement(false)}/>}
     {editModal&&<StoreModal initial={store} onClose={()=>setEditModal(false)} onSave={async p=>{await onUpdateStore(store.id,p);setEditModal(false)}}/>}
@@ -439,7 +439,63 @@ function StoreModal({initial,onClose,onSave}:{initial?:{name:string;phone:string
 }
 
 type NewItem=Omit<Service,'id'|'created_at'>
-function ServiceModal({storeId,initial,onClose,onSave}:{storeId:string;initial?:Service;onClose:()=>void;onSave:(p:any,quantity?:number)=>Promise<void>}){
+function serviceKey(value:string){
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim()
+    .replace(/\bs\s*\/\s*(?:mensagem|msg)\b/g,'sem mensagem')
+    .replace(/\bc\s*\/\s*(?:mensagem|msg)\b/g,'com mensagem')
+    .replace(/\s+/g,' ')
+}
+
+function serviceShortcuts(services:Service[]){
+  const common=[
+    ['Subbat','Substituição de bateria'],
+    ['Tela sem msg','Troca de tela sem mensagem'],
+    ['Bat. sem msg','Troca de bateria sem mensagem'],
+    ['Bat. com msg','Troca de bateria com mensagem'],
+    ['Tela com msg','Troca de tela com mensagem'],
+    ['Placa','Reparo em placa'],
+    ['Subir %','Subir %'],
+    ['Reparo câmera','Reparo em câmera']
+  ]
+  const presets=new Map(common.map(([label,value])=>[serviceKey(value),{label,value}]))
+  const entries=new Map<string,{label:string;value:string;score:number;count:number;last:string}>()
+  const now=Date.parse(today())
+  for(const s of services){
+    if(categoryOf(s)!=='service')continue
+    const value=s.description?.trim().replace(/\s+/g,' ')
+    if(!value||value.length>55||/\d{5,}|@|https?:|R\$/i.test(value))continue
+    let key=serviceKey(value)
+    if(/^(subir\s*%|subir porcentagem)$/.test(key))key='subir %'
+    if(/^(sub\s*bat(?:eria)?\.?|troca de bateria)$/.test(key))key='substituicao de bateria'
+    if(/^(bateria|tela) (sem|com) mensagem$/.test(key))key='troca de '+key
+    const row=entries.get(key)??{...(presets.get(key)??{label:value,value}),score:0,count:0,last:''}
+    row.score+=Math.pow(0.5,Math.max(0,now-Date.parse(s.service_date))/(45*86400000))
+    row.count++
+    if(s.service_date>row.last)row.last=s.service_date
+    entries.set(key,row)
+  }
+  const ranked=[...entries].filter(([key,row])=>row.count>=2||presets.has(key))
+    .sort((a,b)=>b[1].score-a[1].score||b[1].last.localeCompare(a[1].last))
+    .map(([,row])=>({label:row.label,value:row.value}))
+  for(const preset of presets.values())if(!ranked.some(r=>r.value===preset.value))ranked.push(preset)
+  const pinned=ranked.findIndex(r=>r.label==='Subbat')
+  if(pinned>=6)ranked.splice(5,0,...ranked.splice(pinned,1))
+  return ranked
+}
+
+function ServiceShortcuts({services,value,choose}:{services:Service[];value:string;choose:(s:string)=>void}){
+  const choices=useMemo(()=>serviceShortcuts(services),[services])
+  const [more,setMore]=useState(false)
+  const q=serviceKey(value)
+  const matches=choices.filter(r=>serviceKey(r.label+' '+r.value).includes(q))
+  const options=matches.length?[...matches,...choices.filter(r=>!matches.includes(r))]:choices
+  return <div className="quick-services" role="group" aria-label="Atalhos de serviço">
+    {options.slice(0,more?options.length:6).map(r=><button type="button" key={r.value} title={r.value} aria-pressed={serviceKey(r.value)===q} onClick={()=>{choose(r.value);setMore(false)}}>{r.label}</button>)}
+    {options.length>6&&<button type="button" aria-expanded={more} onClick={()=>setMore(!more)}>{more?'Menos':'+ Mais'}</button>}
+  </div>
+}
+
+function ServiceModal({services,storeId,initial,onClose,onSave}:{services:Service[];storeId:string;initial?:Service;onClose:()=>void;onSave:(p:any,quantity?:number)=>Promise<void>}){
   const editingPart=!!initial&&categoryOf(initial)!=='service'
   const [device,setDevice]=useState(initial?.device||'')
   const [description,setDescription]=useState(editingPart?'':initial?.description||'')
@@ -521,6 +577,10 @@ function ServiceModal({storeId,initial,onClose,onSave}:{storeId:string;initial?:
       .modal:has(.service-entry){min-width:0;max-height:92dvh}
       .service-entry,.service-entry *{min-width:0;max-width:100%}
       .service-entry input{width:100%;font-size:16px}
+      .quick-services{display:flex;flex-wrap:wrap;gap:6px;margin-top:-6px}
+      .quick-services button{border:1px solid var(--border);border-radius:18px;padding:7px 11px;font-size:13px;font-weight:550;line-height:1.25;background:var(--secondary-bg);color:var(--text);overflow-wrap:anywhere;min-height:34px}
+      .quick-services button[aria-pressed=true]{background:var(--brand);color:var(--brand-text)}
+      .quick-services button[aria-expanded]{background:transparent;color:var(--text-2)}
       .service-entry .piece{display:grid;gap:12px;border:1px solid var(--border);border-radius:14px;padding:13px;background:var(--bg)}
       .service-entry .piece-head{display:flex;align-items:center;justify-content:space-between}
       .service-entry .piece-head button{color:var(--danger-text)}
@@ -532,6 +592,7 @@ function ServiceModal({storeId,initial,onClose,onSave}:{storeId:string;initial?:
     <label>Aparelho<input value={device} onChange={e=>setDevice(e.target.value)} placeholder="Ex.: iPhone 13 Pro" required/></label>
     {!editingPart&&<>
       <label>Serviço<input value={description} onChange={e=>setDescription(e.target.value)} placeholder="Ex.: Substituição de bateria"/></label>
+      <ServiceShortcuts services={services} value={description} choose={setDescription}/>
       <label>Mão de obra (R$)<input inputMode="decimal" value={amount} onChange={e=>setAmount(maskMoney(e.target.value))} placeholder="0,00" required={!hasPart}/></label>
     </>}
     {!initial&&!hasPart&&<button type="button" className="secondary" onClick={()=>showPart(true)}><Plus/>Adicionar peça</button>}
