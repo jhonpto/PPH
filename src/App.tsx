@@ -123,13 +123,14 @@ export default function App(){
     flash('Lojista atualizado')
   }
 
-  async function addService(payload:{store_id:string;service_date:string;device:string;description:string;amount:number;category?:Category},quantity:number=1){
-    if(data.services.some(s=>s.store_id===payload.store_id&&s.service_date===payload.service_date&&s.device===payload.device&&s.amount===payload.amount&&s.description===payload.description&&categoryOf(s)===payload.category)&&!confirm('Já há lançamento igual neste dia. Criar outro mesmo assim?'))throw Error('')
-    const rows=Array.from({length:Math.max(1,quantity)},()=>({...payload}))
+  async function addService(input:NewItem|NewItem[],quantity=1){
+    const items=Array.isArray(input)?input:[input]
+    if(items.some(payload=>data.services.some(s=>s.store_id===payload.store_id&&s.service_date===payload.service_date&&s.device===payload.device&&s.amount===payload.amount&&s.description===payload.description&&categoryOf(s)===payload.category))&&!confirm('Já há lançamento igual neste dia. Salvar mesmo assim?'))throw Error('')
+    const rows=Array.from({length:Math.max(1,quantity)},()=>items).flat()
     if(supabaseConfigured){
       const {error}=await supabase.from('services').insert(rows); if(error) throw error; await refresh()
     } else mutateLocal(d=>({...d,services:[...rows.map(r=>({id:uid(),...r,created_at:new Date().toISOString()})),...d.services]}))
-    flash(quantity>1?`${quantity} serviços lançados`:'Serviço lançado')
+    flash(rows.length>1?`${rows.length} lançamentos salvos`:'Lançamento salvo')
   }
 
   async function updateService(id:string, payload:{service_date:string;device:string;description:string;amount:number;category?:Category;photo_url?:string}){
@@ -437,12 +438,27 @@ function StoreModal({initial,onClose,onSave}:{initial?:{name:string;phone:string
   return <Modal title={initial?'Editar lojista':'Novo lojista'} onClose={onClose}><form onSubmit={async e=>{e.preventDefault();setBusy(true);try{await onSave({name,phone,note})}catch(e:any){if(e.message)alert(e.message)}finally{setBusy(false)}}}><label>Nome do lojista / loja<input autoFocus value={name} onChange={e=>setName(e.target.value)} required/></label><label>WhatsApp<input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(75) 99999-9999"/></label><label>Observação<textarea value={note} onChange={e=>setNote(e.target.value)} placeholder="Opcional"/></label><div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={busy}>{initial?'Salvar':'Cadastrar'}</button></div></form></Modal>
 }
 
+type NewItem=Omit<Service,'id'|'created_at'>
 function ServiceModal({storeId,initial,onClose,onSave}:{storeId:string;initial?:Service;onClose:()=>void;onSave:(p:any,quantity?:number)=>Promise<void>}){
-  const [device,setDevice]=useState(initial?.device||''); const [description,setDescription]=useState(initial?.description||''); const [amount,setAmount]=useState(initial?moneyMaskFromNumber(initial.amount):''); const [date,setDate]=useState(initial?.service_date||today()); const [quantity,setQuantity]=useState('1'); const [photoFile,setPhotoFile]=useState<File|null>(null); const [photoPreview,setPhotoPreview]=useState(initial?.photo_url||''); const [busy,setBusy]=useState(false)
-  const [category,setCategory]=useState<Category>(initial?.category||'service')
+  const editingPart=!!initial&&categoryOf(initial)!=='service'
+  const [device,setDevice]=useState(initial?.device||'')
+  const [description,setDescription]=useState(editingPart?'':initial?.description||'')
+  const [amount,setAmount]=useState(initial&&!editingPart?moneyMaskFromNumber(initial.amount):'')
+  const [date,setDate]=useState(initial?.service_date||today())
+  const [quantity,setQuantity]=useState('1')
+  const [photoFile,setPhotoFile]=useState<File|null>(null)
+  const [photoPreview,setPhotoPreview]=useState(initial?.photo_url||'')
+  const [busy,setBusy]=useState(false)
+  const [hasPart,showPart]=useState(editingPart)
+  const [outside,setOutside]=useState(initial?.category==='supplier_part')
+  const [partName,setPartName]=useState(editingPart?initial.description:'')
+  const [shopPrice,setShopPrice]=useState(initial?.category==='shop_part'?moneyMaskFromNumber(initial.amount):'')
+  const [sale,setSale]=useState(initial?.category==='supplier_part'?moneyMaskFromNumber(initial.amount):'')
   const [supplier,setSupplier]=useState(initial?.supplier||'')
   const [cost,setCost]=useState(initial?.supplier_cost!=null?moneyMaskFromNumber(initial.supplier_cost):'')
-  const outside=category==='supplier_part'
+  const price=outside?sale:shopPrice
+  const setPrice=outside?setSale:setShopPrice
+  const lock=useRef(false)
   const [recState,setRecState]=useState<'idle'|'recording'|'processing'>('idle')
   const [voiceMsg,setVoiceMsg]=useState('')
   const mediaRef=useRef<MediaRecorder|null>(null)
@@ -478,21 +494,63 @@ function ServiceModal({storeId,initial,onClose,onSave}:{storeId:string;initial?:
     } catch{ setVoiceMsg('Não consegui acessar o microfone. Verifique a permissão.') }
   }
   function stopRecording(){ mediaRef.current?.stop() }
-  const qty=Math.max(1,parseInt(quantity)||1)
-  const totalAmount=unmaskMoney(amount)*qty
+  const qty=Number(quantity)
+  const labor=unmaskMoney(amount),part=hasPart?unmaskMoney(price):0
   async function submit(e:any){
-    e.preventDefault();setBusy(true)
+    e.preventDefault()
+    if(lock.current)return
+    lock.current=true;setBusy(true)
     try{
-      if(!unmaskMoney(amount))throw Error('Informe um valor maior que zero.')
+      if(!Number.isSafeInteger(qty)||qty<1||qty>1000)throw Error('Informe uma quantidade de 1 a 1.000.')
+      if(!device.trim())throw Error('Informe o aparelho.')
+      if(!hasPart&&!labor)throw Error('Informe a mão de obra ou adicione uma peça.')
+      if(hasPart&&(!part||!partName.trim()))throw Error('Informe a peça e o preço de venda.')
+      if(hasPart&&outside&&(!supplier.trim()||!cost))throw Error('Informe o fornecedor e o custo.')
       const photo_url=photoFile?await uploadServicePhoto(photoFile):(initial?.photo_url||undefined)
-      const payload={store_id:storeId,service_date:date,device,description,category,supplier:outside?supplier.trim():null,supplier_cost:outside?unmaskMoney(cost):null,amount:unmaskMoney(amount),...(photo_url?{photo_url}:{})}
-      if(initial) await onSave(payload)
-      else await onSave(payload,qty)
-    } catch(e:any){if(e.message)alert(e.message)} finally { setBusy(false) }
+      const common={store_id:storeId,service_date:date,device:device.trim(),...(photo_url?{photo_url}:{})}
+      const items:NewItem[]=[]
+      if(labor)items.push({...common,description:description.trim(),category:'service',amount:labor,supplier:null,supplier_cost:null})
+      if(hasPart)items.push({...common,description:partName.trim(),category:outside?'supplier_part':'shop_part',amount:part,supplier:outside?supplier.trim():null,supplier_cost:outside?unmaskMoney(cost):null})
+      if(initial)await onSave(items[0])
+      else await onSave(items,qty)
+    }catch(e:any){if(e.message)alert(e.message)}finally{lock.current=false;setBusy(false)}
   }
-  return <Modal title={initial?'Editar serviço':'Novo serviço'} onClose={onClose}><form onSubmit={submit}>
-    {supabaseConfigured&&<div className="voice-box"><button type="button" className={'voice-btn'+(recState==='recording'?' recording':'')} disabled={recState==='processing'} onClick={recState==='recording'?stopRecording:startRecording}><Mic size={18}/>{recState==='recording'?'Gravando... toque para parar':recState==='processing'?'Processando áudio...':'Preencher por voz'}</button>{voiceMsg&&<p className="voice-msg">{voiceMsg}</p>}</div>}
-    <label>Categoria<select value={category} onChange={e=>setCategory(e.target.value as Category)}>{Object.entries(categoryLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label><div className="form-grid"><label>Aparelho<input autoFocus value={device} onChange={e=>setDevice(e.target.value)} placeholder="Ex.: iPhone 13 Pro" required/></label><label>{outside?'Preço de venda (R$)':'Valor unitário (R$)'}<input inputMode="decimal" value={amount} onChange={e=>setAmount(maskMoney(e.target.value))} placeholder="450,00" required/></label></div> {outside&&<><div className="form-grid"><label>Fornecedor local<input required pattern=".*\S.*" value={supplier} onChange={e=>setSupplier(e.target.value)}/></label><label>Custo unitário (R$)<input required inputMode="decimal" value={cost} onChange={e=>setCost(maskMoney(e.target.value))}/></label></div><div className="info-box">Uso interno · Margem bruta por peça {money(unmaskMoney(amount)-unmaskMoney(cost))}</div></>}<label>Descrição do serviço ou peça<input value={description} onChange={e=>setDescription(e.target.value)} placeholder="Ex.: Reparo de placa"/></label><div className="form-grid"><label>Data<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label>{!initial&&<label>Quantidade<input inputMode="numeric" value={quantity} onChange={e=>setQuantity(e.target.value.replace(/\D/g,'')||'1')}/></label>}</div>{!initial&&qty>1&&<div className="info-box">Vai lançar {qty} serviços iguais (mesmo aparelho, valor e data) — total {money(totalAmount)}.</div>}<label>Foto do aparelho (opcional){photoPreview?<img className="photo-preview" src={photoPreview} alt=""/>:null}<input type="file" accept="image/*" capture="environment" onChange={e=>pickPhoto(e.target.files?.[0])}/></label><div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={busy}>{busy?'Salvando...':initial?'Salvar':qty>1?`Salvar ${qty} serviços`:'Salvar serviço'}</button></div></form></Modal>
+  return <Modal title={initial?(editingPart?'Editar peça':'Editar serviço'):'Novo serviço'} onClose={onClose}><form className="service-entry" onSubmit={submit}>
+    <style>{`
+      .modal-backdrop:has(.service-entry){grid-template-columns:minmax(0,1fr);padding:12px}
+      .modal:has(.service-entry){min-width:0;max-height:92dvh}
+      .service-entry,.service-entry *{min-width:0;max-width:100%}
+      .service-entry input{width:100%;font-size:16px}
+      .service-entry .piece{display:grid;gap:12px;border:1px solid var(--border);border-radius:14px;padding:13px;background:var(--bg)}
+      .service-entry .piece-head{display:flex;align-items:center;justify-content:space-between}
+      .service-entry .piece-head button{color:var(--danger-text)}
+      .service-entry .tabs{display:grid;grid-template-columns:1fr 1fr;margin:0}
+      .service-entry .modal-actions{flex-wrap:wrap}
+      .service-entry .payment-total{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;margin:0}
+    `}</style>
+    {supabaseConfigured&&!editingPart&&<div className="voice-box"><button type="button" className={'voice-btn'+(recState==='recording'?' recording':'')} disabled={recState==='processing'||busy} onClick={recState==='recording'?stopRecording:startRecording}><Mic size={18}/>{recState==='recording'?'Gravando... toque para parar':recState==='processing'?'Processando áudio...':'Preencher por voz'}</button>{voiceMsg&&<p className="voice-msg">{voiceMsg}</p>}</div>}
+    <label>Aparelho<input value={device} onChange={e=>setDevice(e.target.value)} placeholder="Ex.: iPhone 13 Pro" required/></label>
+    {!editingPart&&<>
+      <label>Serviço<input value={description} onChange={e=>setDescription(e.target.value)} placeholder="Ex.: Substituição de bateria"/></label>
+      <label>Mão de obra (R$)<input inputMode="decimal" value={amount} onChange={e=>setAmount(maskMoney(e.target.value))} placeholder="0,00" required={!hasPart}/></label>
+    </>}
+    {!initial&&!hasPart&&<button type="button" className="secondary" onClick={()=>showPart(true)}><Plus/>Adicionar peça</button>}
+    {hasPart&&<section className="piece">
+      <div className="piece-head"><b>Peça</b>{!initial&&<button type="button" className="text-button" onClick={()=>showPart(false)}>Remover</button>}</div>
+      <div className="tabs">{[false,true].map(v=><button type="button" key={String(v)} aria-pressed={outside===v} className={outside===v?'active':''} onClick={()=>setOutside(v)}>{v?'Fornecedor':'Minha loja'}</button>)}</div>
+      <label>Nome da peça<input required value={partName} onChange={e=>setPartName(e.target.value)} placeholder="Ex.: Bateria iPhone 13"/></label>
+      {outside&&<><label>Fornecedor local<input required value={supplier} onChange={e=>setSupplier(e.target.value)}/></label><label>Custo unitário (R$)<input required inputMode="decimal" placeholder="0,00" value={cost} onChange={e=>setCost(maskMoney(e.target.value))}/></label></>}
+      <label>{outside?'Preço de venda (R$)':'Preço da peça (R$)'}<input required inputMode="decimal" value={price} onChange={e=>setPrice(maskMoney(e.target.value))} placeholder="0,00"/></label>
+      {outside&&cost&&sale&&<small>Margem por peça · {money(part-unmaskMoney(cost))} · Uso interno</small>}
+      {!initial&&!labor&&<small>Sem mão de obra, apenas a peça será lançada.</small>}
+    </section>}
+    <div className="form-grid"><label>Data<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label>{!initial&&<label>Quantidade<input inputMode="numeric" required value={quantity} onChange={e=>setQuantity(e.target.value.replace(/\D/g,''))}/></label>}</div>
+    {!initial&&qty>1&&<small>A quantidade se aplica a todos os itens acima.</small>}
+    <label>Foto do aparelho (opcional){photoPreview&&<img className="photo-preview" src={photoPreview} alt=""/>}<input type="file" accept="image/*" capture="environment" onChange={e=>pickPhoto(e.target.files?.[0])}/></label>
+    {hasPart&&labor>0&&<small>Mão de obra {money(labor*qty)} + peça {money(part*qty)}</small>}
+    <div className="payment-total"><span>Total do cliente</span><b>{money((labor+part)*qty)}</b></div>
+    <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancelar</button><button className="primary" disabled={busy||recState!=='idle'}>{busy?'Salvando...':initial?'Salvar':hasPart&&labor?'Salvar os dois':hasPart?'Salvar peça':'Salvar serviço'}</button></div>
+  </form></Modal>
 }
 
 function PaymentModal({total,onClose,onSave}:{total:number;onClose:()=>void;onSave:(amount:number,method:string,note:string,discount:number)=>Promise<void>}){
