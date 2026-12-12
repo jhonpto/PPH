@@ -10,15 +10,15 @@ type Store = { id:string; name:string; phone:string; note:string; created_at:str
 type Category = 'service'|'shop_part'|'supplier_part'
 const categoryLabels:Record<Category,string>={service:"Serviços",shop_part:"Peças da loja",supplier_part:"Peças de fornecedor"}
 const categoryOf=(s:Service):Category=>s.category||"service"
-type Service = { category?:Category; id:string; store_id:string; service_date:string; device:string; description:string; amount:number; photo_url?:string|null; created_at:string }
+type Service = { supplier?:string|null; supplier_cost?:number|null; category?:Category; id:string; store_id:string; service_date:string; device:string; description:string; amount:number; photo_url?:string|null; created_at:string }
 type Payment = { id:string; store_id:string; paid_at:string; amount:number; method:string; note:string; created_at:string }
 type Allocation = { id:string; payment_id:string; service_id:string; amount:number }
 type DataSet = { stores:Store[]; services:Service[]; payments:Payment[]; allocations:Allocation[] }
-type View = 'dashboard'|'stores'|'payments'|'settings'|'store'
+type View = 'cash'|'dashboard'|'stores'|'payments'|'settings'|'store'
 
 const money = (n:number) => n.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})
 const dateBR = (s:string) => new Date(s+'T12:00:00').toLocaleDateString('pt-BR')
-const today = () => new Date().toISOString().slice(0,10)
+const today = () => new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Bahia'}).format(new Date())
 const monthStart = () => { const d=new Date(); d.setDate(1); return d.toISOString().slice(0,10) }
 const uid = () => crypto.randomUUID()
 const digits = (s:string) => s.replace(/\D/g,'')
@@ -67,6 +67,7 @@ async function transcribeVoiceService(blob:Blob):Promise<{transcript:string;devi
 }
 
 export default function App(){
+  useIdleLock()
   const [session,setSession]=useState<any>(null)
   const [authLoading,setAuthLoading]=useState(supabaseConfigured)
   const [data,setData]=useState<DataSet>({stores:[],services:[],payments:[],allocations:[]})
@@ -84,28 +85,23 @@ export default function App(){
   useEffect(()=>{
     if(!supabaseConfigured){ setData(loadLocal()); setLoading(false); setAuthLoading(false); return }
     supabase.auth.getSession().then(({data})=>{setSession(data.session);setAuthLoading(false)})
-    const {data:sub}=supabase.auth.onAuthStateChange((event,s)=>{setSession(s); if(event==='PASSWORD_RECOVERY') setRecovery(true)})
+    const {data:sub}=supabase.auth.onAuthStateChange((event,s)=>{setSession(s); if(!s){setData({stores:[],services:[],payments:[],allocations:[]});setView('dashboard')} if(event==='PASSWORD_RECOVERY') setRecovery(true)})
     return ()=>sub.subscription.unsubscribe()
   },[])
 
   useEffect(()=>{
     if(!supabaseConfigured || !session) return
     refresh()
-  },[session])
+  },[session?.user?.id])
 
   const flash=(msg:string)=>{setToast(msg);setTimeout(()=>setToast(''),2200)}
 
   async function refresh(){
     setLoading(true)
-    const [a,b,c,d]=await Promise.all([
-      supabase.from('stores').select('*').order('name'),
-      supabase.from('services').select('*').order('service_date',{ascending:false}),
-      supabase.from('payments').select('*').order('paid_at',{ascending:false}),
-      supabase.from('payment_allocations').select('*')
-    ])
-    const err=a.error||b.error||c.error||d.error
-    if(err) flash('Erro ao carregar: '+err.message)
-    else setData({stores:a.data||[],services:b.data||[],payments:c.data||[],allocations:d.data||[]})
+    try{
+      const [stores,services,payments,allocations]=await Promise.all(['stores','services','payments','payment_allocations'].map(t=>readRows(t,true)))
+      setData({stores:stores.sort((a,b)=>a.name.localeCompare(b.name)),services:services.sort((a,b)=>b.service_date.localeCompare(a.service_date)),payments:payments.sort((a,b)=>b.paid_at.localeCompare(a.paid_at)),allocations})
+    }catch(e:any){alert('Erro ao carregar. Atualize a página. '+e.message)}
     setLoading(false)
   }
 
@@ -122,12 +118,13 @@ export default function App(){
 
   async function updateStore(id:string, payload:{name:string;phone:string;note:string}){
     if(supabaseConfigured){
-      const {error}=await supabase.from('stores').update(payload).eq('id',id); if(error) throw error; await refresh()
+      await correct('stores',data.stores.find(x=>x.id===id),payload); await refresh()
     } else mutateLocal(d=>({...d,stores:d.stores.map(s=>s.id===id?{...s,...payload}:s)}))
     flash('Lojista atualizado')
   }
 
   async function addService(payload:{store_id:string;service_date:string;device:string;description:string;amount:number;category?:Category},quantity:number=1){
+    if(data.services.some(s=>s.store_id===payload.store_id&&s.service_date===payload.service_date&&s.device===payload.device&&s.amount===payload.amount&&s.description===payload.description&&categoryOf(s)===payload.category)&&!confirm('Já há lançamento igual neste dia. Criar outro mesmo assim?'))throw Error('')
     const rows=Array.from({length:Math.max(1,quantity)},()=>({...payload}))
     if(supabaseConfigured){
       const {error}=await supabase.from('services').insert(rows); if(error) throw error; await refresh()
@@ -137,13 +134,13 @@ export default function App(){
 
   async function updateService(id:string, payload:{service_date:string;device:string;description:string;amount:number;category?:Category;photo_url?:string}){
     if(supabaseConfigured){
-      const {error}=await supabase.from('services').update(payload).eq('id',id); if(error) throw error; await refresh()
+      await correct('services',data.services.find(x=>x.id===id),payload); await refresh()
     } else mutateLocal(d=>({...d,services:d.services.map(s=>s.id===id?{...s,...payload}:s)}))
     flash('Serviço atualizado')
   }
 
   async function deleteService(id:string){
-    if(supabaseConfigured){ const {error}=await supabase.from('services').delete().eq('id',id); if(error) throw error; await refresh() }
+    if(supabaseConfigured){ if(!await cancelEntry('services',id,refresh))return }
     else mutateLocal(d=>({...d,services:d.services.filter(x=>x.id!==id)}))
     flash('Serviço removido')
   }
@@ -153,11 +150,8 @@ export default function App(){
     const cap=data.services.filter(s=>s.store_id===storeId&&selectedServiceIds.includes(s.id)).reduce((sum,s)=>sum+serviceOutstanding(s.id,data),0)
     if(discount>0) note=`Total selecionado: ${money(cap)} · Desconto: ${money(discount)} · Recebido: ${money(amount)}${note?'\n'+note:''}`
     if(supabaseConfigured){
-      const {data:p,error}=await supabase.from('payments').insert({store_id:storeId,paid_at:today(),amount,method,note}).select().single()
+      const {error}=await supabase.rpc('cc_receive',{client:storeId,dt:today(),cash:amount,medium:method,memo:note,items:allocations,pid:uid()})
       if(error) throw error
-      const rows=allocations.map(a=>({payment_id:p.id,...a}))
-      const {error:err2}=await supabase.from('payment_allocations').insert(rows)
-      if(err2){ await supabase.from('payments').delete().eq('id',p.id); throw err2 }
       await refresh()
     } else {
       mutateLocal(d=>{
@@ -171,16 +165,14 @@ export default function App(){
   }
 
   async function deleteStore(id:string){
-    if(supabaseConfigured){ const {error}=await supabase.from('stores').delete().eq('id',id); if(error) throw error; await refresh() }
+    if(supabaseConfigured){ if(!await cancelEntry('stores',id,refresh))return }
     else mutateLocal(d=>{ const serviceIds=d.services.filter(s=>s.store_id===id).map(s=>s.id); const payIds=d.payments.filter(p=>p.store_id===id).map(p=>p.id); return {stores:d.stores.filter(s=>s.id!==id),services:d.services.filter(s=>s.store_id!==id),payments:d.payments.filter(p=>p.store_id!==id),allocations:d.allocations.filter(a=>!serviceIds.includes(a.service_id)&&!payIds.includes(a.payment_id))} })
     setView('stores'); setSelectedStoreId(''); flash('Lojista removido')
   }
 
   async function resetStoreHistory(storeId:string){
     if(supabaseConfigured){
-      const {error:e1}=await supabase.from('services').delete().eq('store_id',storeId); if(e1) throw e1
-      const {error:e2}=await supabase.from('payments').delete().eq('store_id',storeId); if(e2) throw e2
-      await refresh()
+      if(!await cancelEntry('history',storeId,refresh))return
     } else mutateLocal(d=>{
       const serviceIds=d.services.filter(s=>s.store_id===storeId).map(s=>s.id)
       const payIds=d.payments.filter(p=>p.store_id===storeId).map(p=>p.id)
@@ -191,8 +183,7 @@ export default function App(){
 
   async function resetAll(){
     if(supabaseConfigured){
-      const {error}=await supabase.from('stores').delete().not('id','is',null); if(error) throw error
-      await refresh()
+      if(!await cancelEntry('all',null,refresh))return
     } else { const empty={stores:[],services:[],payments:[],allocations:[]}; setData(empty); saveLocal(empty) }
     setView('dashboard'); flash('Tudo resetado')
   }
@@ -210,6 +201,7 @@ export default function App(){
       <NavButton active={view==='dashboard'} icon={<Home/>} label="Visão geral" onClick={()=>setView('dashboard')}/>
       <NavButton active={view==='stores'||view==='store'} icon={<Users/>} label="Lojistas" onClick={()=>setView('stores')}/>
       <NavButton active={view==='payments'} icon={<ReceiptText/>} label="Pagamentos" onClick={()=>setView('payments')}/>
+      <NavButton active={view==='cash'} icon={<Banknote/>} label="Caixa" onClick={()=>setView('cash')}/>
       <NavButton active={view==='settings'} icon={<Settings/>} label="Ajustes" onClick={()=>setView('settings')}/>
       <div className="sidebar-foot">{supabaseConfigured?<button className="text-button" onClick={()=>supabase.auth.signOut()}><LogOut size={17}/> Sair</button>:<span className="mode-pill">Modo local</span>}</div>
     </aside>
@@ -219,7 +211,8 @@ export default function App(){
       {loading?<Center><div className="loader"/></Center>:
         view==='dashboard'?<Dashboard data={data} onOpenStore={openStore} onNewService={(id)=>{setSelectedStoreId(id);setView('store')}} businessName={settings.businessName}/>:
         view==='stores'?<StoresPage data={data} onOpenStore={openStore} onAdd={addStore}/>:
-        view==='payments'?<PaymentsPage data={data} businessName={settings.businessName}/>:
+        view==='payments'?<PaymentsPage refresh={refresh} data={data} businessName={settings.businessName}/>:
+        view==='cash'?<Cash data={data} refresh={refresh}/>: 
         view==='settings'?<SettingsPage settings={settings} onSave={(s:any)=>{setSettings(s);localStorage.setItem(settingsKey,JSON.stringify(s));flash('Ajustes salvos')}} online={supabaseConfigured} theme={theme} onThemeChange={setTheme} onResetAll={resetAll}/>:
         store?<StorePage store={store} data={data} onBack={()=>setView('stores')} onAddService={addService} onDeleteService={deleteService} onUpdateService={updateService} onPayment={recordPayment} onDeleteStore={deleteStore} onUpdateStore={updateStore} onResetHistory={resetStoreHistory} businessName={settings.businessName}/>:null}
     </main>
@@ -228,6 +221,7 @@ export default function App(){
       <NavButton active={view==='dashboard'} icon={<Home/>} label="Início" onClick={()=>setView('dashboard')}/>
       <NavButton active={view==='stores'||view==='store'} icon={<Users/>} label="Lojistas" onClick={()=>setView('stores')}/>
       <NavButton active={view==='payments'} icon={<ReceiptText/>} label="Pagamentos" onClick={()=>setView('payments')}/>
+      <NavButton active={view==='cash'} icon={<Banknote/>} label="Caixa" onClick={()=>setView('cash')}/>
       <NavButton active={view==='settings'} icon={<Settings/>} label="Ajustes" onClick={()=>setView('settings')}/>
     </nav>
     {toast&&<div className="toast"><Check size={18}/>{toast}</div>}
@@ -361,7 +355,7 @@ function StorePage({store,data,onBack,onAddService,onDeleteService,onUpdateServi
     try {
       await onAddService(duplicatePayload(s))
       setTab('open');setSelected([])
-    } catch(err:any){alert('Não foi possível duplicar: '+err.message)}
+    } catch(err:any){if(err.message)alert('Não foi possível duplicar: '+err.message)}
     finally {duplicateLock.current=false;setDuplicating(false)}
   }
   const selectedTotal=selected.reduce((sum,id)=>sum+serviceOutstanding(id,data),0)
@@ -384,7 +378,7 @@ function StorePage({store,data,onBack,onAddService,onDeleteService,onUpdateServi
     <div className="service-list">{groups.map(g=>{
       if(g.services.length===1){
         const s=g.services[0]
-        return <ServiceRow key={s.id} s={s} data={data} selected={selected.includes(s.id)} onToggle={()=>toggle(s.id)} onEdit={()=>setEditingService(s)} onDuplicate={()=>duplicateService(s)} duplicating={duplicating} onDelete={()=>confirm('Excluir este lançamento?')&&onDeleteService(s.id)}/>
+        return <ServiceRow key={s.id} s={s} data={data} selected={selected.includes(s.id)} onToggle={()=>toggle(s.id)} onEdit={()=>setEditingService(s)} onDuplicate={()=>duplicateService(s)} duplicating={duplicating} onDelete={()=>confirm('Cancelar este lançamento?')&&onDeleteService(s.id)}/>
       }
       const ids=g.services.map(s=>s.id)
       const groupOutstanding=g.services.reduce((sum,s)=>sum+serviceOutstanding(s.id,data),0)
@@ -393,7 +387,7 @@ function StorePage({store,data,onBack,onAddService,onDeleteService,onUpdateServi
       const expanded=expandedGroups.has(g.key)
       return <div className="service-group" key={g.key}>
         <div className="service-row">{anyOpen?<input className="check" type="checkbox" checked={allSelected} onChange={()=>toggleGroup(ids)}/>:<div className="paid-check"><Check/></div>}<div className="grow"><div className="service-top"><b>{g.device} ×{g.services.length}</b><span>{dateBR(g.service_date)}</span></div><p>{g.description||'Serviço'}</p></div><div className="service-price group"><div><b>{money(g.amount)}</b><span>cada</span></div><div><b>{money(groupOutstanding)}</b><span>{anyOpen?'em aberto':'pago'}</span></div></div><button className="icon" title={expanded?'Recolher':'Ver individualmente'} onClick={()=>toggleExpand(g.key)}>{expanded?<ChevronDown/>:<ChevronRight/>}</button></div>
-        {expanded&&<div className="service-subgroup">{g.services.map(s=><ServiceRow key={s.id} s={s} data={data} selected={selected.includes(s.id)} onToggle={()=>toggle(s.id)} onEdit={()=>setEditingService(s)} onDuplicate={()=>duplicateService(s)} duplicating={duplicating} onDelete={()=>confirm('Excluir este lançamento?')&&onDeleteService(s.id)}/>)}</div>}
+        {expanded&&<div className="service-subgroup">{g.services.map(s=><ServiceRow key={s.id} s={s} data={data} selected={selected.includes(s.id)} onToggle={()=>toggle(s.id)} onEdit={()=>setEditingService(s)} onDuplicate={()=>duplicateService(s)} duplicating={duplicating} onDelete={()=>confirm('Cancelar este lançamento?')&&onDeleteService(s.id)}/>)}</div>}
       </div>
     })}{!visible.length&&<Empty title={tab==='open'?'Nenhum serviço em aberto':'Nenhum lançamento aqui'} text={tab==='open'?'Nenhum saldo em aberto nos serviços do período selecionado.':'Os serviços aparecerão conforme forem lançados.'}/>}</div>
     {serviceModal&&<ServiceModal storeId={store.id} onClose={()=>setServiceModal(false)} onSave={async (p,qty)=>{await onAddService(p,qty);setServiceModal(false)}}/>}
@@ -401,7 +395,7 @@ function StorePage({store,data,onBack,onAddService,onDeleteService,onUpdateServi
     {paymentModal&&<PaymentModal total={selectedTotal} onClose={()=>setPaymentModal(false)} onSave={async (amount,method,note,discount)=>{await onPayment(store.id,selected,amount,method,note,discount);setSelected([]);setPaymentModal(false)}}/>}
     {statement&&<StatementModal store={store} data={data} businessName={businessName} initialRange={range} onClose={()=>setStatement(false)}/>}
     {editModal&&<StoreModal initial={store} onClose={()=>setEditModal(false)} onSave={async p=>{await onUpdateStore(store.id,p);setEditModal(false)}}/>}
-    <div className="danger-zone"><div className="store-actions"><button className="danger-outline" onClick={()=>confirm(`Zerar todo o histórico de ${store.name} (serviços e pagamentos)? O cadastro do lojista continua, só o histórico some. Essa ação não pode ser desfeita.`)&&onResetHistory(store.id)}><Trash2/>Zerar histórico</button><button className="danger-outline" onClick={()=>confirm(`Excluir ${store.name} e todo o histórico? Essa ação não pode ser desfeita.`)&&onDeleteStore(store.id)}><Trash2/>Excluir lojista</button></div></div>
+    <div className="danger-zone"><div className="store-actions"><button className="danger-outline" onClick={()=>confirm(`Zerar todo o histórico de ${store.name} (serviços e pagamentos)? O cadastro do lojista continua, só o histórico some. Os cancelamentos ficam no histórico.`)&&onResetHistory(store.id)}><Trash2/>Zerar histórico</button><button className="danger-outline" onClick={()=>confirm(`Excluir ${store.name} e todo o histórico? Os cancelamentos ficam no histórico.`)&&onDeleteStore(store.id)}><Trash2/>Excluir lojista</button></div></div>
   </Page>
 }
 
@@ -410,24 +404,24 @@ function ServiceRow({s,data,selected,onToggle,onEdit,onDelete,onDuplicate,duplic
   return <div className={'service-row '+(out<=0.009?'paid':'')}>
     {out>0.009?<input className="check" type="checkbox" checked={selected} onChange={onToggle}/>:<div className="paid-check"><Check/></div>}
     {s.photo_url&&<a href={s.photo_url} target="_blank" rel="noreferrer"><img className="service-photo" src={s.photo_url} alt=""/></a>}
-    <div className="grow"><div className="service-top"><b>{s.device}</b><span>{dateBR(s.service_date)}</span></div><p>{s.description||'Serviço'}</p><small>{categoryLabels[categoryOf(s)]}</small>{discount>0?<small>Recebido {money(paid)} · Desconto {money(discount)}{out>0.009?` · Restante ${money(out)}`:''}</small>:paid>0&&out>0.009&&<small>Pago {money(paid)} · Restante {money(out)}</small>}</div>
+    <div className="grow"><div className="service-top"><b>{s.device}</b><span>{dateBR(s.service_date)}</span></div><p>{s.description||'Serviço'}</p><small>{categoryLabels[categoryOf(s)]}{s.supplier_cost!=null&&<> · {s.supplier} · Custo {money(s.supplier_cost)} · Margem {money(s.amount-s.supplier_cost-discount)}</>}</small>{discount>0?<small>Recebido {money(paid)} · Desconto {money(discount)}{out>0.009?` · Restante ${money(out)}`:''}</small>:paid>0&&out>0.009&&<small>Pago {money(paid)} · Restante {money(out)}</small>}</div>
     <div className="service-price"><b>{money(s.amount)}</b><span>{out<=0.009?(discount>0?'Quitado com desconto':'Pago'):out<s.amount?`${money(out)} aberto`:'Em aberto'}</span></div>
     <button className="icon" title="Duplicar serviço" aria-label={`Duplicar serviço ${s.device}`} disabled={duplicating} onClick={onDuplicate}><Copy/></button>
     {out>0.009&&servicePaid(s.id,data)<=0.009&&<><button className="icon" title="Editar" onClick={onEdit}><Pencil/></button><button className="icon danger" title="Excluir" onClick={onDelete}><Trash2/></button></>}
   </div>
 }
 
-function PaymentsPage({data,businessName}:{data:DataSet;businessName:string}){
+function PaymentsPage({data,businessName,refresh}:{refresh:()=>Promise<void>;data:DataSet;businessName:string}){
   const [receipt,setReceipt]=useState<Payment|null>(null)
-  return <Page><Header title="Pagamentos" subtitle="Histórico de tudo que entrou."/><div className="list-card">{data.payments.map(p=>{const st=data.stores.find(s=>s.id===p.store_id); const qty=data.allocations.filter(a=>a.payment_id===p.id).length; return <button className="debtor-row" onClick={()=>setReceipt(p)} key={p.id}><div className="avatar"><CreditCard/></div><div className="grow"><b>{st?.name||'Lojista removido'}</b><span>{dateBR(p.paid_at)} · {qty} serviço(s) · {p.method||'Não informado'}{paymentDiscount(p,data)>0?` · Desconto ${money(paymentDiscount(p,data))}`:''}</span></div><div className="row-money success"><b>{money(p.amount)}</b><ChevronRight/></div></button>})}{!data.payments.length&&<Empty title="Nenhum pagamento ainda" text="As baixas realizadas aparecerão aqui."/>}</div>{receipt&&<ReceiptModal payment={receipt} data={data} businessName={businessName} onClose={()=>setReceipt(null)}/>}</Page>
+  return <Page><Header title="Pagamentos" subtitle="Histórico de tudo que entrou."/><div className="list-card">{data.payments.map(p=>{const st=data.stores.find(s=>s.id===p.store_id); const qty=data.allocations.filter(a=>a.payment_id===p.id).length; return <div key={p.id}><button className="debtor-row" onClick={()=>setReceipt(p)}><div className="avatar"><CreditCard/></div><div className="grow"><b>{st?.name||'Lojista removido'}</b><span>{dateBR(p.paid_at)} · {qty} serviço(s) · {p.method||'Não informado'}{paymentDiscount(p,data)>0?` · Desconto ${money(paymentDiscount(p,data))}`:''}</span></div><div className="row-money success"><b>{money(p.amount)}</b><ChevronRight/></div></button>{supabaseConfigured&&<button className="text-button" onClick={()=>confirm("Estornar este recebimento e reabrir o saldo?")&&cancelEntry("payments",p.id,refresh)}>Estornar</button>}</div>})}{!data.payments.length&&<Empty title="Nenhum pagamento ainda" text="As baixas realizadas aparecerão aqui."/>}</div>{receipt&&<ReceiptModal payment={receipt} data={data} businessName={businessName} onClose={()=>setReceipt(null)}/>}</Page>
 }
 
 function SettingsPage({settings,onSave,online,theme,onThemeChange,onResetAll}:{settings:any;onSave:(s:any)=>void;online:boolean;theme:string;onThemeChange:(t:string)=>void;onResetAll:()=>Promise<void>}){
   const [name,setName]=useState(settings.businessName||'Centro do Reparo')
   function resetAll(){
-    if(prompt('Isso apaga TODOS os lojistas, serviços e pagamentos da conta (seu login continua). Para confirmar, digite RESETAR:')==='RESETAR') onResetAll()
+    if(prompt('Isso cancela TODOS os lojistas, serviços e pagamentos da conta (seu login continua). Para confirmar, digite RESETAR:')==='RESETAR') onResetAll()
   }
-  return <Page><Header title="Ajustes" subtitle="Configurações simples do sistema."/><div className="panel narrow"><label>Nome no fechamento e recibo<input value={name} onChange={e=>setName(e.target.value)}/></label><button className="primary" onClick={()=>onSave({businessName:name})}>Salvar</button><hr/><h3>Aparência</h3><div className="tabs"><button className={theme==='system'?'active':''} onClick={()=>onThemeChange('system')}>Automático</button><button className={theme==='light'?'active':''} onClick={()=>onThemeChange('light')}>Claro</button><button className={theme==='dark'?'active':''} onClick={()=>onThemeChange('dark')}>Escuro</button></div><hr/><h3>Armazenamento</h3><p>{online?'Online com Supabase. Seus dados podem ser acessados em outros aparelhos usando a mesma conta.':'Local neste navegador. Ideal para teste; para uso real configure o Supabase conforme o README.'}</p><hr/><h3>Zona de risco</h3><p>Use só em teste — apaga dados de verdade e não tem como desfazer.</p><button className="danger-outline" onClick={resetAll}><Trash2/>Resetar tudo</button></div></Page>
+  return <Page><Header title="Ajustes" subtitle="Configurações simples do sistema."/><div className="panel narrow"><label>Nome no fechamento e recibo<input value={name} onChange={e=>setName(e.target.value)}/></label><button className="primary" onClick={()=>onSave({businessName:name})}>Salvar</button><hr/><h3>Aparência</h3><div className="tabs"><button className={theme==='system'?'active':''} onClick={()=>onThemeChange('system')}>Automático</button><button className={theme==='light'?'active':''} onClick={()=>onThemeChange('light')}>Claro</button><button className={theme==='dark'?'active':''} onClick={()=>onThemeChange('dark')}>Escuro</button></div><hr/><h3>Armazenamento</h3><p>{online?'Online com Supabase. Seus dados podem ser acessados em outros aparelhos usando a mesma conta.':'Local neste navegador. Ideal para teste; para uso real configure o Supabase conforme o README.'}</p><hr/><h3>Zona de risco</h3><p>Cancela lojistas e seus lançamentos. O caixa diário fica separado.</p><button className="danger-outline" onClick={resetAll}><Trash2/>Resetar tudo</button></div></Page>
 }
 
 function Header({title,subtitle,action}:{title:string;subtitle:string;action?:any}){return <div className="page-header"><div><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>}
@@ -440,12 +434,15 @@ function Modal({children,onClose,title}:{children:any;onClose:()=>void;title:str
 
 function StoreModal({initial,onClose,onSave}:{initial?:{name:string;phone:string;note:string};onClose:()=>void;onSave:(p:any)=>Promise<void>}){
   const [name,setName]=useState(initial?.name||''); const [phone,setPhone]=useState(initial?.phone||''); const [note,setNote]=useState(initial?.note||''); const [busy,setBusy]=useState(false)
-  return <Modal title={initial?'Editar lojista':'Novo lojista'} onClose={onClose}><form onSubmit={async e=>{e.preventDefault();setBusy(true);try{await onSave({name,phone,note})}finally{setBusy(false)}}}><label>Nome do lojista / loja<input autoFocus value={name} onChange={e=>setName(e.target.value)} required/></label><label>WhatsApp<input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(75) 99999-9999"/></label><label>Observação<textarea value={note} onChange={e=>setNote(e.target.value)} placeholder="Opcional"/></label><div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={busy}>{initial?'Salvar':'Cadastrar'}</button></div></form></Modal>
+  return <Modal title={initial?'Editar lojista':'Novo lojista'} onClose={onClose}><form onSubmit={async e=>{e.preventDefault();setBusy(true);try{await onSave({name,phone,note})}catch(e:any){if(e.message)alert(e.message)}finally{setBusy(false)}}}><label>Nome do lojista / loja<input autoFocus value={name} onChange={e=>setName(e.target.value)} required/></label><label>WhatsApp<input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(75) 99999-9999"/></label><label>Observação<textarea value={note} onChange={e=>setNote(e.target.value)} placeholder="Opcional"/></label><div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={busy}>{initial?'Salvar':'Cadastrar'}</button></div></form></Modal>
 }
 
 function ServiceModal({storeId,initial,onClose,onSave}:{storeId:string;initial?:Service;onClose:()=>void;onSave:(p:any,quantity?:number)=>Promise<void>}){
   const [device,setDevice]=useState(initial?.device||''); const [description,setDescription]=useState(initial?.description||''); const [amount,setAmount]=useState(initial?moneyMaskFromNumber(initial.amount):''); const [date,setDate]=useState(initial?.service_date||today()); const [quantity,setQuantity]=useState('1'); const [photoFile,setPhotoFile]=useState<File|null>(null); const [photoPreview,setPhotoPreview]=useState(initial?.photo_url||''); const [busy,setBusy]=useState(false)
   const [category,setCategory]=useState<Category>(initial?.category||'service')
+  const [supplier,setSupplier]=useState(initial?.supplier||'')
+  const [cost,setCost]=useState(initial?.supplier_cost!=null?moneyMaskFromNumber(initial.supplier_cost):'')
+  const outside=category==='supplier_part'
   const [recState,setRecState]=useState<'idle'|'recording'|'processing'>('idle')
   const [voiceMsg,setVoiceMsg]=useState('')
   const mediaRef=useRef<MediaRecorder|null>(null)
@@ -486,15 +483,16 @@ function ServiceModal({storeId,initial,onClose,onSave}:{storeId:string;initial?:
   async function submit(e:any){
     e.preventDefault();setBusy(true)
     try{
+      if(!unmaskMoney(amount))throw Error('Informe um valor maior que zero.')
       const photo_url=photoFile?await uploadServicePhoto(photoFile):(initial?.photo_url||undefined)
-      const payload={store_id:storeId,service_date:date,device,description,category,amount:unmaskMoney(amount),...(photo_url?{photo_url}:{})}
+      const payload={store_id:storeId,service_date:date,device,description,category,supplier:outside?supplier.trim():null,supplier_cost:outside?unmaskMoney(cost):null,amount:unmaskMoney(amount),...(photo_url?{photo_url}:{})}
       if(initial) await onSave(payload)
       else await onSave(payload,qty)
-    } finally { setBusy(false) }
+    } catch(e:any){if(e.message)alert(e.message)} finally { setBusy(false) }
   }
   return <Modal title={initial?'Editar serviço':'Novo serviço'} onClose={onClose}><form onSubmit={submit}>
     {supabaseConfigured&&<div className="voice-box"><button type="button" className={'voice-btn'+(recState==='recording'?' recording':'')} disabled={recState==='processing'} onClick={recState==='recording'?stopRecording:startRecording}><Mic size={18}/>{recState==='recording'?'Gravando... toque para parar':recState==='processing'?'Processando áudio...':'Preencher por voz'}</button>{voiceMsg&&<p className="voice-msg">{voiceMsg}</p>}</div>}
-    <label>Categoria<select value={category} onChange={e=>setCategory(e.target.value as Category)}>{Object.entries(categoryLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label><div className="form-grid"><label>Aparelho<input autoFocus value={device} onChange={e=>setDevice(e.target.value)} placeholder="Ex.: iPhone 13 Pro" required/></label><label>Valor unitário (R$)<input inputMode="decimal" value={amount} onChange={e=>setAmount(maskMoney(e.target.value))} placeholder="450,00" required/></label></div><label>Descrição do serviço ou peça<input value={description} onChange={e=>setDescription(e.target.value)} placeholder="Ex.: Reparo de placa"/></label><div className="form-grid"><label>Data<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label>{!initial&&<label>Quantidade<input inputMode="numeric" value={quantity} onChange={e=>setQuantity(e.target.value.replace(/\D/g,'')||'1')}/></label>}</div>{!initial&&qty>1&&<div className="info-box">Vai lançar {qty} serviços iguais (mesmo aparelho, valor e data) — total {money(totalAmount)}.</div>}<label>Foto do aparelho (opcional){photoPreview?<img className="photo-preview" src={photoPreview} alt=""/>:null}<input type="file" accept="image/*" capture="environment" onChange={e=>pickPhoto(e.target.files?.[0])}/></label><div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={busy}>{busy?'Salvando...':initial?'Salvar':qty>1?`Salvar ${qty} serviços`:'Salvar serviço'}</button></div></form></Modal>
+    <label>Categoria<select value={category} onChange={e=>setCategory(e.target.value as Category)}>{Object.entries(categoryLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label><div className="form-grid"><label>Aparelho<input autoFocus value={device} onChange={e=>setDevice(e.target.value)} placeholder="Ex.: iPhone 13 Pro" required/></label><label>{outside?'Preço de venda (R$)':'Valor unitário (R$)'}<input inputMode="decimal" value={amount} onChange={e=>setAmount(maskMoney(e.target.value))} placeholder="450,00" required/></label></div> {outside&&<><div className="form-grid"><label>Fornecedor local<input required pattern=".*\S.*" value={supplier} onChange={e=>setSupplier(e.target.value)}/></label><label>Custo unitário (R$)<input required inputMode="decimal" value={cost} onChange={e=>setCost(maskMoney(e.target.value))}/></label></div><div className="info-box">Uso interno · Margem bruta por peça {money(unmaskMoney(amount)-unmaskMoney(cost))}</div></>}<label>Descrição do serviço ou peça<input value={description} onChange={e=>setDescription(e.target.value)} placeholder="Ex.: Reparo de placa"/></label><div className="form-grid"><label>Data<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label>{!initial&&<label>Quantidade<input inputMode="numeric" value={quantity} onChange={e=>setQuantity(e.target.value.replace(/\D/g,'')||'1')}/></label>}</div>{!initial&&qty>1&&<div className="info-box">Vai lançar {qty} serviços iguais (mesmo aparelho, valor e data) — total {money(totalAmount)}.</div>}<label>Foto do aparelho (opcional){photoPreview?<img className="photo-preview" src={photoPreview} alt=""/>:null}<input type="file" accept="image/*" capture="environment" onChange={e=>pickPhoto(e.target.files?.[0])}/></label><div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={busy}>{busy?'Salvando...':initial?'Salvar':qty>1?`Salvar ${qty} serviços`:'Salvar serviço'}</button></div></form></Modal>
 }
 
 function PaymentModal({total,onClose,onSave}:{total:number;onClose:()=>void;onSave:(amount:number,method:string,note:string,discount:number)=>Promise<void>}){
@@ -526,7 +524,7 @@ function ReceiptModal({payment,data,businessName,onClose}:{payment:Payment;data:
   const remaining=store?storeOpen(store.id,data):0
   const discount=paymentDiscount(payment,data)
   const settled=+(payment.amount+discount).toFixed(2)
-  const text=`${businessName}\nComprovante de pagamento\n\nCliente: ${store?.name||'-'}\nData: ${dateBR(payment.paid_at)}\n\n${rows.map(x=>`${categoryLabels[categoryOf(x.s!)]} · ${x.s!.device} - ${x.s!.description||'Serviço'} - ${money(x.a.amount)}`).join('\n')}\n\n${discount>0?`Total baixado antes do desconto: ${money(settled)}\nDesconto concedido: ${money(discount)}\n`:''}Total recebido: ${money(payment.amount)}\nSaldo atual em aberto: ${money(remaining)}`
+  const text=`${businessName}\nComprovante de pagamento\n\nCliente: ${store?.name||'-'}\nData: ${dateBR(payment.paid_at)}\n\n${rows.map(x=>`${x.s!.device} - ${x.s!.description||'Serviço'} - ${money(x.a.amount)}`).join('\n')}\n\n${discount>0?`Total baixado antes do desconto: ${money(settled)}\nDesconto concedido: ${money(discount)}\n`:''}Total recebido: ${money(payment.amount)}\nSaldo atual em aberto: ${money(remaining)}`
   const copy=()=>navigator.clipboard.writeText(text)
   const whats=()=>window.open(`https://wa.me/${normalizePhone(store?.phone||'')}?text=${encodeURIComponent(text)}`,'_blank')
   return <Modal title="Comprovante de pagamento" onClose={onClose}><div className="statement-preview printable"><div className="receipt-brand">{businessName}</div><b>Comprovante de pagamento</b><span>{store?.name}</span><span>{dateBR(payment.paid_at)} · {payment.method}</span>{rows.map(x=><div className="statement-line" key={x.a.id}><span>{x.s!.device}<small>{x.s!.description}</small></span><b>{money(x.a.amount)}</b></div>)}<>{discount>0&&<><div className="statement-line"><span>Total baixado antes do desconto</span><b>{money(settled)}</b></div><div className="statement-line"><span>Desconto concedido</span><b>− {money(discount)}</b></div></>}</><div className="statement-total"><span>Total recebido</span><b>{money(payment.amount)}</b></div><div className="receipt-balance">Saldo atual em aberto: <b>{money(remaining)}</b></div></div><div className="share-actions"><button className="secondary" onClick={copy}><ClipboardCopy/>Copiar</button><button className="secondary" onClick={()=>window.print()}><Download/>Salvar PDF</button><button className="whatsapp" disabled={!store?.phone} onClick={whats}><MessageCircle/>WhatsApp</button></div></Modal>
@@ -546,8 +544,8 @@ function storeOpen(storeId:string,data:DataSet){return data.services.filter(s=>s
 function ageDays(date:string){return Math.floor((Date.now()-new Date(date+'T12:00:00').getTime())/86400000)}
 function storeOld(storeId:string,data:DataSet){return data.services.filter(s=>s.store_id===storeId&&ageDays(s.service_date)>30).reduce((sum,s)=>sum+serviceOutstanding(s.id,data),0)}
 function normalizePhone(p:string){let d=digits(p); if(d && !d.startsWith('55')) d='55'+d; return d}
-function buildStatementText(businessName:string,store:Store,services:Service[],data:DataSet,start:string,end:string){const body=services.map(s=>`${dateBR(s.service_date)} - ${categoryLabels[categoryOf(s)]} · ${s.device}${s.description?' - '+s.description:''} - ${money(serviceOutstanding(s.id,data))}`).join('\n');const total=services.reduce((sum,s)=>sum+serviceOutstanding(s.id,data),0);return `${businessName}\n\nOlá! Segue seu fechamento:\n\n${body||'Nenhum serviço em aberto no período.'}\n\nTotal em aberto: ${money(total)}\nPeríodo: ${dateBR(start)} a ${dateBR(end)}`}
-function buildReminderText(businessName:string,store:Store,services:Service[],data:DataSet){const body=services.map(s=>`${dateBR(s.service_date)} - ${categoryLabels[categoryOf(s)]} · ${s.device}${s.description?' - '+s.description:''} - ${money(serviceOutstanding(s.id,data))}`).join('\n');const total=services.reduce((sum,s)=>sum+serviceOutstanding(s.id,data),0);return `${businessName}\n\nOlá, ${store.name}! Passando para lembrar do(s) serviço(s) em aberto:\n\n${body}\n\nTotal: ${money(total)}\n\nQualquer dúvida, é só chamar!`}
+function buildStatementText(businessName:string,store:Store,services:Service[],data:DataSet,start:string,end:string){const body=services.map(s=>`${dateBR(s.service_date)} - ${s.device}${s.description?' - '+s.description:''} - ${money(serviceOutstanding(s.id,data))}`).join('\n');const total=services.reduce((sum,s)=>sum+serviceOutstanding(s.id,data),0);return `${businessName}\n\nOlá! Segue seu fechamento:\n\n${body||'Nenhum serviço em aberto no período.'}\n\nTotal em aberto: ${money(total)}\nPeríodo: ${dateBR(start)} a ${dateBR(end)}`}
+function buildReminderText(businessName:string,store:Store,services:Service[],data:DataSet){const body=services.map(s=>`${dateBR(s.service_date)} - ${s.device}${s.description?' - '+s.description:''} - ${money(serviceOutstanding(s.id,data))}`).join('\n');const total=services.reduce((sum,s)=>sum+serviceOutstanding(s.id,data),0);return `${businessName}\n\nOlá, ${store.name}! Passando para lembrar do(s) serviço(s) em aberto:\n\n${body}\n\nTotal: ${money(total)}\n\nQualquer dúvida, é só chamar!`}
 
 type Period = { mode:'all'|'month'|'7'|'15'|'custom'; month:string; start:string; end:string }
 const localDate=(d:Date)=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
@@ -569,7 +567,7 @@ function inPeriod(date:string,r:ReturnType<typeof periodRange>){return r.valid&&
 
 function PeriodFilter({value,onChange}:{value:Period;onChange:(p:Period)=>void}){
   const range=periodRange(value)
-  return <div className="period-filter"><style>{`.period-filter{margin:0 0 20px;padding:16px;border:1px solid var(--border);border-radius:14px;background:var(--surface)}.period-fields{display:flex;flex-wrap:wrap;gap:12px}.period-fields label{display:grid;gap:7px;flex:1;min-width:160px;font-size:13px;font-weight:700;color:var(--text-muted)}.period-fields input,.period-fields select{width:100%;min-width:0;padding:11px 12px;border:1px solid var(--input-border);border-radius:10px;background:var(--surface);color:var(--text)}.period-filter small{display:block;margin-top:10px;color:var(--text-muted)}.period-activity{margin-bottom:20px}.period-activity h3{margin:8px 0}.period-activity p{margin:8px 0}@media(max-width:600px){.period-fields label{min-width:100%}}`}</style><div className="period-fields"><label>Período<select value={value.mode} onChange={e=>onChange({...value,mode:e.target.value as Period['mode']})}><option value="all">Geral — todo o período</option><option value="month">Mês específico</option><option value="7">Últimos 7 dias</option><option value="15">Últimos 15 dias</option><option value="custom">Personalizado</option></select></label>{value.mode==='month'&&<label>Mês e ano<input type="month" value={value.month} onChange={e=>onChange({...value,month:e.target.value})}/></label>}{value.mode==='custom'&&<><label>De<input type="date" value={value.start} max={value.end} onChange={e=>onChange({...value,start:e.target.value})}/></label><label>Até<input type="date" value={value.end} min={value.start} onChange={e=>onChange({...value,end:e.target.value})}/></label></>}</div><small role="status">{!range.valid?'Selecione um período válido: a data final deve ser igual ou posterior à inicial.':value.mode==='all'?'Todos os registros.':`${dateBR(range.start)} a ${dateBR(range.end)} · Serviços pela data do serviço; recebimentos pela data do pagamento. Saldos em aberto são os atuais dos serviços selecionados.`}</small></div>
+  return <div className="period-filter"><style>{`.period-filter{margin:0 0 20px;padding:16px;border:1px solid var(--border);border-radius:14px;background:var(--surface)}.period-fields{display:flex;flex-wrap:wrap;gap:12px}.period-fields label{display:grid;gap:7px;flex:1;min-width:160px;font-size:13px;font-weight:700;color:var(--text-muted)}.period-fields input,.period-fields select{width:100%;min-width:0;padding:11px 12px;border:1px solid var(--input-border);border-radius:10px;background:var(--surface);color:var(--text)}.period-filter small{display:block;margin-top:10px;color:var(--text-muted)}.period-activity{margin-bottom:20px}.period-activity h3{margin:8px 0}.period-activity p{margin:8px 0}@media(max-width:600px){.period-fields label{min-width:100%}}`}</style><div className="period-fields"><label>Período<select value={value.mode} onChange={e=>onChange({...value,mode:e.target.value as Period['mode']})}><option value="all">Geral — todo o período</option><option value="month">Mês específico</option><option value="7">Últimos 7 dias</option><option value="15">Últimos 15 dias</option><option value="custom">Personalizado</option></select></label>{value.mode==='month'&&<label>Mês e ano<input type="month" value={value.month} onChange={e=>onChange({...value,month:e.target.value})}/></label>}{value.mode==='custom'&&<><label>De<input type="date" value={value.start} max={value.end} onChange={e=>onChange({...value,start:e.target.value})}/></label><label>Até<input type="date" value={value.end} min={value.start} onChange={e=>onChange({...value,end:e.target.value})}/></label></>}</div><small role="status">{!range.valid?'Selecione um período válido: a data final deve ser igual ou posterior à inicial.':value.mode==='all'?'Todos os registros.':`${dateBR(range.start)} a ${dateBR(range.end)} · Lançamentos pela data da nota; recebimentos pela data do pagamento. Saldos em aberto são os atuais dos serviços selecionados.`}</small></div>
 }
 type ReceiptPart = {payment:Payment; service?:Service; cash:number; discount:number}
 // Allocate cash and discounts in integer cents, using the same discount split as serviceDiscount.
@@ -618,7 +616,7 @@ function PeriodActivity({services,payments,data}:{services:Service[];payments:Pa
   const report=useMemo(()=>periodReport(filteredServices,payments,data,category),[filteredServices,payments,data,category])
   const gross=report.production.reduce((sum,r)=>sum+r.gross,0),received=report.production.reduce((sum,r)=>sum+r.cash,0),discount=report.production.reduce((sum,r)=>sum+r.discount,0)
   return <div className="period-activity"><style>{`.period-report{margin:20px 0}.period-report h2{font-size:20px;margin:0 0 8px}.period-report p{font-size:13px}.period-table-wrap{overflow-x:auto}.period-table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}.period-table th,.period-table td{padding:12px 9px;border-bottom:1px solid var(--border);white-space:nowrap}.period-table th{color:var(--text-muted);font-weight:600}.period-receipt{border-bottom:1px solid var(--border);padding:12px 0}.period-receipt summary{cursor:pointer;display:flex;justify-content:space-between;gap:12px;font-size:13px}.period-receipt summary b{white-space:nowrap}.period-report .metric-grid{margin:16px 0}.period-report>details>summary{cursor:pointer;font-weight:650;padding:16px 0}`}</style>
-    <CategorySummary services={services} payments={payments} data={data}/><label>Detalhar categoria<select value={category} onChange={e=>setCategory(e.target.value as Category|"all")}><option value="all">Total geral — todas as categorias</option>{Object.entries(categoryLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label><section className="panel period-report"><h2>Produção pela data do lançamento</h2><p>Lançamentos da categoria e do período selecionados. O recebido inclui pagamentos em qualquer data, inclusive nos meses seguintes. Os saldos são atuais.</p>
+    <SupplierReport services={services} data={data}/><CategorySummary services={services} payments={payments} data={data}/><label>Detalhar categoria<select value={category} onChange={e=>setCategory(e.target.value as Category|"all")}><option value="all">Total geral — todas as categorias</option>{Object.entries(categoryLabels).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label><section className="panel period-report"><h2>Produção pela data do lançamento</h2><p>Lançamentos da categoria e do período selecionados. O recebido inclui pagamentos em qualquer data, inclusive nos meses seguintes. Os saldos são atuais.</p>
     <div className="metric-grid"><Metric label="Total produzido / lançado" value={money(gross/100)} strong/><Metric label="Já recebido desses serviços" value={money(received/100)}/><Metric label="Descontos desses serviços" value={money(discount/100)}/><Metric label="Saldo atual desses serviços" value={money(report.production.reduce((sum,r)=>sum+r.open,0)/100)}/></div>
     {report.production.length?<div className="period-table-wrap"><table className="period-table"><thead><tr><th>Mês do serviço</th><th>Lançado</th><th>Recebido até agora</th><th>Descontos</th><th>Em aberto hoje</th></tr></thead><tbody>{report.production.map(r=><tr key={r.month}><td>{monthLabel(r.month)}</td><td>{money(r.gross/100)}</td><td>{money(r.cash/100)}</td><td>{money(r.discount/100)}</td><td>{money(r.open/100)}</td></tr>)}</tbody></table></div>:<p>Nenhum serviço lançado no período.</p>}
     <details><summary>Quando esses serviços foram pagos</summary><p>Valores referentes apenas aos serviços selecionados, mesmo que o pagamento tenha incluído outras notas.</p><ReceiptDetails parts={report.cohortParts} data={data}/>{!report.cohortParts.length&&<p>Nenhum recebimento vinculado a esses serviços.</p>}</details></section>
@@ -658,7 +656,7 @@ function serviceDiscount(id:string,data:DataSet){
   }
   return cents/100
 }
-function duplicatePayload(s:Service){return {store_id:s.store_id,service_date:s.service_date,device:s.device,description:s.description,category:categoryOf(s),amount:s.amount,...(s.photo_url?{photo_url:s.photo_url}:{})}}
+function duplicatePayload(s:Service){return {store_id:s.store_id,service_date:s.service_date,device:s.device,description:s.description,category:categoryOf(s),supplier:s.supplier??null,supplier_cost:s.supplier_cost??null,amount:s.amount,...(s.photo_url?{photo_url:s.photo_url}:{})}}
 
 function CategorySummary({services,payments,data}:{services:Service[];payments:Payment[];data:DataSet}){
  return <div className="metric-grid">{(Object.keys(categoryLabels) as Category[]).map(category=>{
@@ -666,4 +664,153 @@ function CategorySummary({services,payments,data}:{services:Service[];payments:P
  const sum=(key:'gross'|'cash'|'discount'|'open')=>r.production.reduce((n,p)=>n+p[key],0)/100
  return <section className="metric" key={category}><span>{categoryLabels[category]}</span><b>{money(sum('gross'))}</b><small>Lançado no período</small><small>Recebido desses lançamentos: {money(sum('cash'))}</small><small>Descontos: {money(sum('discount'))}</small><small>Pendente: {money(sum('open'))}</small><small>Entrou no período: {money(r.cashTotal/100)}</small></section>
  })}</div>
+}
+
+async function readRows(table:string,active=false){
+ const rows:any[]=[]
+ for(let i=0;;i+=500){
+  let q=supabase.from(table).select('*').order('id').range(i,i+499)
+  if(active) q=q.is('canceled',null)
+  const {data,error}=await q
+  if(error)throw error
+  rows.push(...data)
+  if(data.length<500)return rows
+ }
+}
+function reason(){
+ const why=prompt('Qual o motivo desta alteração?')?.trim()
+ if(!why)throw Error('Alteração não realizada. O motivo é obrigatório.')
+ return why
+}
+async function correct(table:string,row:any,values:any){
+ const {error,data}=await supabase.from(table).update({...values,change_reason:reason()}).eq('id',row.id).eq('revision',row.revision).select('id')
+ if(error)throw error
+ if(!data.length)throw Error('O registro mudou. Atualize a página.')
+}
+async function cancelEntry(kind:string,target:string|null,refresh:()=>Promise<void>,batch?:string){
+ try{
+ const {error}=await supabase.rpc('cc_cancel',{kind,target,why:reason(),restore_batch:batch||null})
+ if(error)throw error
+ await refresh();return true
+ }catch(e:any){alert(e.code==='23505'?'Já existe um fechamento para essa data.':e.message);return false}
+}
+function useIdleLock(){
+ useEffect(()=>{
+ if(!supabaseConfigured)return
+ let last=Date.now(),blocked=false
+ const check=()=>{if(Date.now()-last>=30*60000&&!blocked){blocked=true;supabase.auth.getSession().then(async r=>{if(r.data.session){await supabase.auth.signOut({scope:'local'})}blocked=false;last=Date.now()})}}
+ const touch=()=>{check();last=Date.now()}
+ const events=['pointerdown','keydown','scroll','visibilitychange']
+ events.forEach(e=>document.addEventListener(e,touch,true))
+ const id=setInterval(check,15000)
+ return ()=>{clearInterval(id);events.forEach(e=>document.removeEventListener(e,touch,true))}
+ },[])
+}
+function SupplierReport({services,data}:{services:Service[],data:DataSet}){
+ const groups=new Map<string,{qty:number,cost:number,sale:number,discount:number}>()
+ let missing=0
+ for(const s of services){
+ if(s.category!=='supplier_part')continue
+ if(s.supplier_cost==null){missing++;continue}
+ const key=s.supplier!.trim().toLocaleUpperCase('pt-BR')
+ const g=groups.get(key)||{qty:0,cost:0,sale:0,discount:0}
+ g.qty++;g.cost+=Math.round(s.supplier_cost*100);g.sale+=Math.round(s.amount*100);g.discount+=Math.round(serviceDiscount(s.id,data)*100);groups.set(key,g)
+ }
+ if(!groups.size&&!missing)return null
+ const total=[...groups.values()].reduce((a,g)=>a+g.sale-g.cost-g.discount,0)
+ return <details className="panel cc"><summary>Margem de fornecedores · {money(total/100)}</summary><p>Uso interno · vendas lançadas menos custos e descontos, inclusive vendas a prazo.</p>{[...groups].map(([name,g])=><div key={name} className="ccrow"><div><b>{name} · {g.qty} peça(s)</b><small>Venda {money(g.sale/100)} · Custo {money(g.cost/100)} · Desconto {money(g.discount/100)}</small></div><div><b>{money((g.sale-g.cost-g.discount)/100)}</b><small>Média {money((g.sale-g.cost-g.discount)/100/g.qty)}</small></div></div>)}{!!missing&&<p>{missing} sem custo informado, fora do cálculo.</p>}</details>
+}
+const titles:Record<string,string>={services:'Lançamentos',payments:'Recebimentos',stores:'Lojistas',daily_cash:'Caixa',closed_months:'Fechamentos',payment_allocations:'Baixas',finance_history:'Histórico'}
+function Cash({data,refresh}:{data:DataSet;refresh:()=>Promise<void>}){
+ const [rows,setRows]=useState<any[]>([]),[months,setMonths]=useState<any[]>([]),[history,setHistory]=useState<any[]>([])
+ const [mode,modeSet]=useState('month'),[month,M]=useState(today().slice(0,7)),[start,S]=useState(today().slice(0,7)+'-01'),[end,E]=useState(today())
+ const [edit,setEdit]=useState<any>(null),[busy,B]=useState(false),[ready,R]=useState(false),[error,err]=useState(''),[limit,L]=useState(30)
+ const [day,D]=useState(today()),[amount,A]=useState(''),[negative,N]=useState(false),[note,T]=useState('')
+ async function load(){
+  if(!supabaseConfigured)return
+  try{const [a,b,h]=await Promise.all([readRows('daily_cash',true),readRows('closed_months'),readRows('finance_history')])
+  setRows(a.sort((x,y)=>y.day.localeCompare(x.day)));setMonths(b);setHistory(h.sort((x,y)=>y.created_at.localeCompare(x.created_at)));R(true);err('')}catch(e:any){err(e.message)}
+ }
+ useEffect(()=>{load()},[])
+ const valid=mode==='all'||(mode==='custom'?!!start&&!!end&&start<=end:!!month)
+ const match=(d:string)=>valid&&(mode==='all'||(mode==='custom'?d>=start&&d<=end:d.startsWith(mode==='year'?month.slice(0,4):month)))
+ const list=rows.filter(r=>match(r.day))
+ const locked=months.find(m=>m.month===month+'-01')
+ const sum=(r:any[])=>r.reduce((n,x)=>n+Math.round(x.amount*100),0)/100
+ const total=sum(list)
+ const scoped=data.services.filter(s=>match(s.service_date))
+ const missed=Array.from({length:31},(_,i)=>month+'-'+String(i+1).padStart(2,'0')).filter(d=>valid&&mode==='month'&&d<today()&&new Date(d+'T12:00:00').getMonth()+1===Number(month.slice(5))&&!list.some(x=>x.day===d))
+ function open(r?:any){setEdit(r||{});D(r?.day||today());T(r?.note||'');N(r?.amount<0);A(r?moneyMaskFromNumber(Math.abs(r.amount)):'')}
+ async function act(fn:()=>Promise<void>){if(busy)return;B(true);try{await fn();await load()}catch(e:any){alert(e.code==='23505'?'Já existe fechamento para essa data. Edite o registro existente.':e.message)}finally{B(false)}}
+ async function save(){
+  const values={day,note,amount:(negative?-1:1)*unmaskMoney(amount)}
+  if(edit.id)await correct('daily_cash',edit,values)
+  else {const {error}=await supabase.from('daily_cash').insert(values);if(error)throw error}
+  if(!match(day)){M(day.slice(0,7));modeSet('month')}setEdit(null)
+ }
+ async function lock(){
+ if(!confirm((locked?.locked?'Reabrir ':'Bloquear lançamentos e alterações de ')+month+'?'))return
+ if(locked)await correct('closed_months',locked,{locked:!locked.locked})
+ else {const {error}=await supabase.from('closed_months').insert({month:month+'-01'});if(error)throw error}
+ }
+ const max=Math.max(1,...list.map(r=>Math.abs(r.amount)))
+ const retro=history.filter(h=>h.previous&&String(h.current_data.day||h.current_data.service_date||h.current_data.paid_at||'').slice(0,7)<new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Bahia'}).format(new Date(h.created_at)).slice(0,7)&&(h.current_data.day||h.current_data.service_date||h.current_data.paid_at)&&match(h.current_data.day||h.current_data.service_date||h.current_data.paid_at))
+ const batches=new Map<string,any[]>()
+ for(const h of history){const k=h.current_data.canceled||h.previous?.canceled;if(k&&!batches.has(k))batches.set(k,history.filter(x=>x.current_data.canceled===k||x.previous?.canceled===k))}
+ const restored=new Set(history.filter(h=>h.previous?.canceled&&!h.current_data.canceled).map(h=>h.previous.canceled))
+ if(!supabaseConfigured)return <Page>O caixa exige acesso à conta online.</Page>
+ if(!ready)return <Page>{error||'Carregando caixa…'}{error&&<button onClick={load}>Tentar novamente</button>}</Page>
+ return <Page><div className="cc"><Header title="Caixa diário" subtitle="Resultado do livro-caixa, separado das contas dos lojistas." action={<button className="primary" onClick={()=>open()}><Plus/>Lançar dia</button>}/>
+ {error&&<p role="alert">{error}</p>}
+ <div className="panel"><div className="form-grid"><label>Período<select value={mode} onChange={e=>modeSet(e.target.value)}><option value="month">Mês</option><option value="year">Ano</option><option value="custom">Personalizado</option><option value="all">Geral</option></select></label>
+ {mode==='month'&&<label>Mês<input type="month" value={month} onChange={e=>M(e.target.value)}/></label>}
+ {mode==='year'&&<label>Ano<select value={month.slice(0,4)} onChange={e=>M(e.target.value+'-01')}>{[...new Set([today(),month,...rows.map(r=>r.day),...data.services.map(s=>s.service_date)].map(d=>d.slice(0,4)))].sort().reverse().map(y=><option key={y}>{y}</option>)}</select></label>}
+ {mode==='custom'&&<><label>De<input type="date" value={start} onChange={e=>S(e.target.value)}/></label><label>Até<input type="date" value={end} onChange={e=>E(e.target.value)}/></label></>}</div>
+ {!valid&&<p>Confira as datas.</p>}
+ <div className="payment-total"><span>Resultado acumulado</span><b>{money(total)}</b></div>
+ <div className="metric-grid"><Metric label="Dias positivos" value={money(sum(list.filter(r=>r.amount>0)))}/><Metric label="Dias negativos" value={money(sum(list.filter(r=>r.amount<0)))}/><Metric label="Média por dia lançado" value={list.length?money(total/list.length):'—'}/><Metric label="Dias lançados" value={String(list.length)}/></div>
+ {mode==='month'&&valid&&<><button className="secondary" disabled={busy} onClick={()=>act(lock)}>{locked?.locked?'Mês fechado · Reabrir':'Fechar mês'}</button><p>O bloqueio inclui as notas e os pagamentos datados neste mês. Notas antigas ainda podem receber pagamentos em meses abertos.</p></>}
+ {!!missed.length&&<details><summary>{missed.length} dias sem lançamento</summary>{missed.map(d=>d.slice(-2)).join(', ')}</details>}</div>
+ <section className="panel"><h2>Contas dos lojistas</h2><p>Saldo atual dos lançamentos do período, separado do caixa.</p>{Object.entries(categoryLabels).map(([k,v])=>{const items=scoped.filter(s=>categoryOf(s)===k);return <div className="ccrow" key={k}><span>{v} · {items.length}</span><b>{money(items.reduce((n,s)=>n+serviceOutstanding(s.id,data),0))}</b></div>})}
+ <SupplierReport services={scoped} data={data}/></section>
+ <section className="panel"><h2>Resultado por dia</h2>{!list.length&&<p>Nenhum fechamento neste período.</p>}
+ {list.map(r=><div className="ccrow" key={r.id}><div className="grow"><b>{dateBR(r.day)}</b><small>{r.note}</small><div className="track"><div style={{width:Math.abs(r.amount)*100/max+'%',background:r.amount<0?'var(--danger-text)':'var(--success-text)'}}/></div></div><b style={{color:r.amount<0?'var(--danger-text)':'var(--success-text)'}}>{money(r.amount)}</b><button className="icon" aria-label="Editar dia" onClick={()=>open(r)}><Pencil/></button><button className="icon danger" aria-label="Cancelar dia" onClick={()=>confirm('Cancelar este fechamento?')&&cancelEntry('daily_cash',r.id,load)}><Trash2/></button></div>)}</section>
+ {!!retro.length&&<details className="panel"><summary>{retro.length} alteração(ões) em meses anteriores no período</summary>{retro.map(h=><p key={h.id}>{titles[h.entity]} · {h.current_data.day||h.current_data.service_date||h.current_data.paid_at} · {h.reason}</p>)}</details>}
+ <details className="panel"><summary>Histórico de alterações</summary><p>Desde a ativação do histórico · todos os períodos</p>
+ {history.slice(0,limit).map(h=>{const a=h.current_data,b=h.previous,k=a.canceled;return <details key={h.id}><summary>{titles[h.entity]} · {k?'Cancelamento':b?.canceled?'Recuperação':b?'Alteração':'Cadastro'} · {new Date(h.created_at).toLocaleString('pt-BR',{timeZone:'America/Bahia'})}</summary>
+ <p>{h.actor} · {h.reason||'Registro inicial'}</p><p>{a.name||a.device||a.day||a.paid_at||a.month} {a.description} {a.amount!=null?money(a.amount):''}</p>
+ {Object.keys(a).filter(f=>!['id','user_id','created_at','revision','change_reason','canceled'].includes(f)&&a[f]!==b?.[f]&&(a[f]!=null||b?.[f]!=null)).map(f=><small key={f}>{fieldName(f)} · {b?String(b[f]??'—')+' → ':''}{String(a[f]??'—')}</small>)}
+ {k&&!restored.has(k)&&<button className="secondary" onClick={()=>confirm('Recuperar todos os '+batches.get(k)?.length+' registros deste cancelamento?')&&cancelEntry('restore',null,refresh,k)}>Recuperar cancelamento</button>}</details>})}
+ {limit<history.length&&<button className="secondary" onClick={()=>L(limit+30)}>Mostrar mais</button>}</details>
+ <button className="secondary" disabled={busy} onClick={()=>act(exportBook)}><Download/>Excel completo · uso interno</button>
+ {edit&&<Modal title={edit.id?'Editar dia':'Lançar dia'} onClose={()=>setEdit(null)}><form onSubmit={e=>{e.preventDefault();act(save)}}>
+ <label>Data<input type="date" required value={day} max={today()} onChange={e=>D(e.target.value)}/></label>
+ <div className="tabs">{[false,true].map(v=><button type="button" key={String(v)} className={negative===v?'active':''} onClick={()=>N(v)}>{v?'− Negativo':'+ Positivo ou zero'}</button>)}</div>
+ <label>Resultado do dia (R$)<input inputMode="decimal" required placeholder="0,00" value={amount} onChange={e=>{if(e.target.value.includes('-'))N(true);A(maskMoney(e.target.value))}}/></label>
+ <label>Observação opcional<textarea value={note} onChange={e=>T(e.target.value)}/></label><button className="primary" disabled={busy}>Salvar {money((negative?-1:1)*unmaskMoney(amount))}</button></form></Modal>}
+ </div></Page>
+}
+function fieldName(k:string){return ({name:'Nome',amount:'Valor',day:'Data',note:'Observação',device:'Aparelho',description:'Descrição',supplier:'Fornecedor',supplier_cost:'Custo',service_date:'Data do lançamento',category:'Categoria',locked:'Bloqueado',month:'Mês',phone:'Telefone',paid_at:'Data do pagamento',method:'Forma de pagamento',store_id:'Lojista',service_id:'Nota',payment_id:'Pagamento',canceled:'Cancelamento',user_id:'Conta',reason:'Motivo',actor:'Autor',created_at:'Criado em',previous:'Antes',current_data:'Depois'} as Record<string,string>)[k]||k}
+async function exportBook(){
+ const {zipSync,strToU8}=await import('fflate')
+ const files:Record<string,Uint8Array>={}
+ const ns='http://schemas.openxmlformats.org/spreadsheetml/2006/main',rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+ const put=(path:string,xml:string)=>files[path]=strToU8('<?xml version="1.0" encoding="UTF-8"?>'+xml)
+ const esc=(x:any)=>String(typeof x==='object'&&x?JSON.stringify(x):x??'').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+ const tables=Object.keys(titles)
+ let sheets='',links='',types=''
+ for(const [idx,t] of tables.entries()){
+  const n=idx+1,rows=await readRows(t),keys=Object.keys(rows[0]||{})
+  const sheet=[keys.map(fieldName),...rows.map(r=>keys.map(k=>r[k]))].map((row,i)=>'<row r="'+(i+1)+'">'+row.map(v=>typeof v==='number'?'<c><v>'+v+'</v></c>':'<c t="inlineStr"><is><t xml:space="preserve">'+esc(v)+'</t></is></c>').join('')+'</row>').join('')
+  put('xl/worksheets/sheet'+n+'.xml','<worksheet xmlns="'+ns+'"><sheetData>'+sheet+'</sheetData></worksheet>')
+  sheets+='<sheet name="'+titles[t]+'" sheetId="'+n+'" r:id="r'+n+'"/>'
+  links+='<Relationship Id="r'+n+'" Type="'+rel+'/worksheet" Target="worksheets/sheet'+n+'.xml"/>'
+  types+='<Override PartName="/xl/worksheets/sheet'+n+'.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+ }
+ const wrap=(content:string)=>'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+content+'</Relationships>'
+ put('_rels/.rels',wrap('<Relationship Id="r1" Type="'+rel+'/officeDocument" Target="xl/workbook.xml"/>'))
+ put('xl/_rels/workbook.xml.rels',wrap(links))
+ put('xl/workbook.xml','<workbook xmlns="'+ns+'" xmlns:r="'+rel+'"><sheets>'+sheets+'</sheets></workbook>')
+ put('[Content_Types].xml','<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'+types+'</Types>')
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([zipSync(files)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));a.download='Centro-Contas-interno-'+today()+'.xlsx';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)
 }
